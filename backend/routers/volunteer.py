@@ -2,37 +2,69 @@ import json
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, EmailStr, field_validator
-from sqlalchemy.orm import Session
 
-from database import SessionLocal
-from models.volunteer_registration import VolunteerRegistration
+from services.volunteer_json_store import (
+    append_volunteer,
+    email_registered,
+    find_by_email,
+    hash_password,
+    uploads_base_dir,
+    verify_password,
+)
 from services.whatsapp_providers import build_confirmation_text, send_whatsapp_confirmation
 
 router = APIRouter()
 
+PHONE_PATTERN_LEN = 10
+AADHAR_LEN = 12
 
-class VolunteerRegistrationRequest(BaseModel):
-    full_name: str
+
+class VolunteerLoginRequest(BaseModel):
     email: EmailStr
-    phone: str
+    password: str
 
-    @field_validator("full_name")
+    @field_validator("password")
     @classmethod
-    def validate_name(cls, value: str) -> str:
-        clean_value = value.strip()
-        if not clean_value:
-            raise ValueError("Full name is required")
-        return clean_value
+    def password_non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Password is required")
+        return value
 
-    @field_validator("phone")
-    @classmethod
-    def validate_phone(cls, value: str) -> str:
-        digits_only = "".join(ch for ch in value if ch.isdigit())
-        if len(digits_only) != 10:
-            raise ValueError("Phone must be a 10-digit number")
-        return digits_only
+
+class VolunteerLoginResponse(BaseModel):
+    reference_id: str
+    full_name: str
+    email: str
+
+
+def _digits(value: str) -> str:
+    return "".join(ch for ch in value if ch.isdigit())
+
+
+def _build_full_name(first: str, middle: str, last: str) -> str:
+    parts = [first.strip(), middle.strip(), last.strip()]
+    return " ".join(p for p in parts if p)
+
+
+@router.post("/login", response_model=VolunteerLoginResponse)
+def volunteer_login(payload: VolunteerLoginRequest) -> VolunteerLoginResponse:
+    row = find_by_email(str(payload.email))
+    if not row:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    stored_hash = row.get("password_hash")
+    if not isinstance(stored_hash, str) or not verify_password(
+        payload.password, stored_hash
+    ):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    return VolunteerLoginResponse(
+        reference_id=str(row["reference_id"]),
+        full_name=str(row.get("full_name", "")),
+        email=str(row.get("email", "")),
+    )
 
 
 class VolunteerRegistrationResponse(BaseModel):
@@ -43,53 +75,136 @@ class VolunteerRegistrationResponse(BaseModel):
     whatsapp_detail: str | None = None
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
 @router.post("/register", response_model=VolunteerRegistrationResponse)
-def register_volunteer(payload: VolunteerRegistrationRequest, db: Session = Depends(get_db)):
-    reference_id = f"VK-{int(datetime.now(timezone.utc).timestamp() * 1000) % 100000000:08d}"
+async def register_volunteer(
+    firstName: str = Form(...),
+    middleName: str = Form(""),
+    lastName: str = Form(...),
+    phone: str = Form(...),
+    emergencyPhone: str = Form(...),
+    address: str = Form(...),
+    qualification: str = Form(...),
+    dob: str = Form(...),
+    aadharNo: str = Form(...),
+    gender: str = Form(...),
+    bloodGroup: str = Form(""),
+    motherTongue: str = Form(""),
+    languagesKnown: str = Form(...),
+    enrollmentDate: str = Form(...),
+    email: str = Form(...),
+    institute: str = Form(""),
+    unit: str = Form(""),
+    profession: str = Form(""),
+    specialSkills: str = Form(""),
+    tshirtSize: str = Form(...),
+    maritalStatus: str = Form(""),
+    phyDisability: str = Form(""),
+    chronicDisease: str = Form(""),
+    ongoingMedications: str = Form(""),
+    password: str = Form(...),
+    photo: UploadFile | None = File(None),
+    aadhar_copy: UploadFile | None = File(None),
+) -> VolunteerRegistrationResponse:
+    clean_phone = _digits(phone)
+    clean_emergency = _digits(emergencyPhone)
+    if len(clean_phone) != PHONE_PATTERN_LEN:
+        raise HTTPException(status_code=400, detail="Phone must be a 10-digit number.")
+    if len(clean_emergency) != PHONE_PATTERN_LEN:
+        raise HTTPException(
+            status_code=400, detail="Emergency contact must be a 10-digit number."
+        )
+    if len(_digits(aadharNo)) != AADHAR_LEN:
+        raise HTTPException(status_code=400, detail="Aadhaar must be 12 digits.")
+    if len(password) < 6:
+        raise HTTPException(
+            status_code=400, detail="Password must be at least 6 characters."
+        )
+
+    email_clean = email.strip()
+    if email_registered(email_clean):
+        raise HTTPException(
+            status_code=409,
+            detail="Volunteer already registered with this email.",
+        )
+
+    reference_id = (
+        f"VK-{int(datetime.now(timezone.utc).timestamp() * 1000) % 100000000:08d}"
+    )
+    full_name = _build_full_name(firstName, middleName, lastName)
+
+    upload_root = uploads_base_dir() / reference_id
+    upload_root.mkdir(parents=True, exist_ok=True)
+    data_dir = upload_root.parent.parent
+
+    photo_path: str | None = None
+    if photo and photo.filename:
+        ext = _safe_file_suffix(photo.filename)
+        dest = upload_root / f"photo{ext}"
+        body = await photo.read()
+        dest.write_bytes(body)
+        photo_path = str(dest.relative_to(data_dir))
+
+    aadhar_path: str | None = None
+    if aadhar_copy and aadhar_copy.filename:
+        ext = _safe_file_suffix(aadhar_copy.filename)
+        dest = upload_root / f"aadhar_copy{ext}"
+        body = await aadhar_copy.read()
+        dest.write_bytes(body)
+        aadhar_path = str(dest.relative_to(data_dir))
+
     qr_payload = {
         "referenceId": reference_id,
-        "name": payload.full_name,
-        "phone": payload.phone,
-        "email": payload.email,
+        "name": full_name,
+        "phone": clean_phone,
+        "email": email_clean,
         "createdAt": datetime.now(timezone.utc).isoformat(),
     }
     qr_value = json.dumps(qr_payload, separators=(",", ":"))
 
-    plain_message = build_confirmation_text(payload.full_name, reference_id)
+    plain_message = build_confirmation_text(full_name, reference_id)
     url_message = quote(plain_message)
-    whatsapp_url = f"https://wa.me/91{payload.phone}?text={url_message}"
+    whatsapp_url = f"https://wa.me/91{clean_phone}?text={url_message}"
 
-    existing = (
-        db.query(VolunteerRegistration)
-        .filter(
-            VolunteerRegistration.email == payload.email,
-            VolunteerRegistration.phone == payload.phone,
-        )
-        .first()
+    record = {
+        "reference_id": reference_id,
+        "full_name": full_name,
+        "first_name": firstName.strip(),
+        "middle_name": middleName.strip(),
+        "last_name": lastName.strip(),
+        "phone": clean_phone,
+        "emergency_phone": clean_emergency,
+        "address": address.strip(),
+        "qualification": qualification.strip(),
+        "dob": dob.strip(),
+        "aadhar_no": _digits(aadharNo),
+        "gender": gender.strip(),
+        "blood_group": bloodGroup.strip(),
+        "mother_tongue": motherTongue.strip(),
+        "languages_known": languagesKnown.strip(),
+        "enrollment_date": enrollmentDate.strip(),
+        "email": email_clean,
+        "institute": institute.strip(),
+        "unit": unit.strip(),
+        "profession": profession.strip(),
+        "special_skills": specialSkills.strip(),
+        "tshirt_size": tshirtSize.strip(),
+        "marital_status": maritalStatus.strip(),
+        "phy_disability": phyDisability.strip(),
+        "chronic_disease": chronicDisease.strip(),
+        "ongoing_medications": ongoingMedications.strip(),
+        "password_hash": hash_password(password),
+        "photo_path": photo_path,
+        "aadhar_copy_path": aadhar_path,
+        "qr_value": qr_value,
+        "whatsapp_url": whatsapp_url,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    append_volunteer(record)
+
+    delivery_status, delivery_detail = send_whatsapp_confirmation(
+        clean_phone, plain_message
     )
-    if existing:
-        raise HTTPException(status_code=409, detail="Volunteer already registered with this email and phone.")
-
-    volunteer = VolunteerRegistration(
-        reference_id=reference_id,
-        full_name=payload.full_name,
-        email=str(payload.email),
-        phone=payload.phone,
-        qr_value=qr_value,
-        whatsapp_url=whatsapp_url,
-    )
-    db.add(volunteer)
-    db.commit()
-
-    delivery_status, delivery_detail = send_whatsapp_confirmation(payload.phone, plain_message)
 
     return VolunteerRegistrationResponse(
         reference_id=reference_id,
@@ -98,3 +213,13 @@ def register_volunteer(payload: VolunteerRegistrationRequest, db: Session = Depe
         whatsapp_status=delivery_status,
         whatsapp_detail=delivery_detail,
     )
+
+
+def _safe_file_suffix(filename: str) -> str:
+    """Return a safe file extension including the dot, default .bin."""
+    name = filename.strip()
+    if "." in name:
+        ext = "." + name.rsplit(".", 1)[-1].lower()
+        if len(ext) <= 8:
+            return ext
+    return ".bin"
