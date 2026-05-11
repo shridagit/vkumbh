@@ -1,4 +1,7 @@
 venv/
+.venv/
 node_modules/
 .env
 __pycache__/
+data/volunteers.json
+data/volunteer_uploads/
